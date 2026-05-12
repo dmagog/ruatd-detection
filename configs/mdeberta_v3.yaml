@@ -1,0 +1,44 @@
+# Stronger encoder: multilingual DeBERTa-v3-base. Same training recipe as
+# baseline ruBERT — a clean apples-to-apples comparison.
+
+experiment_name: mdeberta_v3_binary
+seed: 42
+
+task:
+  name: binary
+  num_labels: 2
+
+data:
+  cache_dir: data/raw
+  max_length: 256
+  truncation: longest_first
+  inner_val_size: 0.1
+
+model:
+  backbone: microsoft/mdeberta-v3-base   # 280M params; tight but fits on 8GB w/ fp16
+  dropout: 0.1
+  pooling: cls
+
+training:
+  output_dir: checkpoints/mdeberta_v3_binary
+  num_train_epochs: 3
+  per_device_train_batch_size: 16        # smaller bs because mDeBERTa has more params
+  per_device_eval_batch_size: 32
+  gradient_accumulation_steps: 2         # effective bs = 32
+  learning_rate: 1.0e-5                  # DeBERTa-v3 prefers lower LR
+  weight_decay: 0.01
+  warmup_ratio: 0.1
+  lr_scheduler_type: linear
+  fp16: true
+  bf16: false
+  evaluation_strategy: epoch
+  save_strategy: epoch
+  load_best_model_at_end: true
+  metric_for_best_model: eval_accuracy
+  greater_is_better: true
+  logging_steps: 50
+  save_total_limit: 2
+  report_to: tensorboard
+  dataloader_num_workers: 2
+  optim: adamw_torch
+  gradient_checkpointing: true           # saves ~30% VRAM, ~10% slower

@@ -1,0 +1,47 @@
+# mDeBERTa-v3-base on RTX 2070 (8GB) — fp32 to dodge the
+# "Attempting to unscale FP16 gradients" issue we hit with DeBERTa-v3
+# on Kaggle. Slower per step but stable.
+
+experiment_name: mdeberta_v3_2070
+seed: 42
+
+task:
+  name: binary
+  num_labels: 2
+
+data:
+  cache_dir: data/raw
+  max_length: 256
+  truncation: longest_first
+  inner_val_size: 0.1
+
+model:
+  backbone: microsoft/mdeberta-v3-base
+  dropout: 0.1
+  pooling: cls
+
+training:
+  output_dir: checkpoints/mdeberta_v3_2070
+  num_train_epochs: 3
+  per_device_train_batch_size: 8
+  per_device_eval_batch_size: 16
+  gradient_accumulation_steps: 4         # effective bs = 32
+  learning_rate: 1.0e-5
+  weight_decay: 0.01
+  warmup_ratio: 0.1
+  lr_scheduler_type: linear
+  fp16: false                            # fp32 — unscale-safe
+  bf16: false                            # RTX 2070 (Turing) has no bf16
+  evaluation_strategy: epoch
+  save_strategy: epoch
+  save_steps: 500                        # also save mid-epoch snapshots for resume safety
+  load_best_model_at_end: true
+  metric_for_best_model: eval_accuracy
+  greater_is_better: true
+  logging_steps: 100
+  save_total_limit: 3
+  report_to: tensorboard
+  dataloader_num_workers: 2
+  optim: adamw_torch
+  gradient_checkpointing: true
+  resume_from_latest: true

@@ -1,0 +1,15 @@
+{
+  "id": "georgymamarin/ruatd-predict-rubert",
+  "title": "RuATD predict ruBERT",
+  "code_file": "main.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": "true",
+  "enable_gpu": "true",
+  "enable_tpu": "false",
+  "enable_internet": "true",
+  "dataset_sources": ["georgymamarin/ruatd-checkpoints"],
+  "competition_sources": ["ruatd-2022-bi"],
+  "kernel_sources": [],
+  "model_sources": []
+}

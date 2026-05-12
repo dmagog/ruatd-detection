@@ -1,0 +1,47 @@
+# mDeBERTa-v3-base — Kaggle T4 (16 GB) profile.
+# Effective batch = 32 to match research-paper setups; gradient checkpointing
+# is *off* on T4 since we have headroom (vs RTX 2070).
+
+experiment_name: mdeberta_v3_binary_kaggle
+seed: 42
+
+task:
+  name: binary
+  num_labels: 2
+
+data:
+  cache_dir: data/raw
+  max_length: 256
+  truncation: longest_first
+  inner_val_size: 0.1
+
+model:
+  backbone: microsoft/mdeberta-v3-base   # 280M
+  dropout: 0.1
+  pooling: cls
+
+training:
+  output_dir: checkpoints/mdeberta_v3_binary_kaggle
+  num_train_epochs: 3
+  per_device_train_batch_size: 16        # bs 16 to keep fp32 on 16GB
+  per_device_eval_batch_size: 32
+  gradient_accumulation_steps: 2         # eff bs = 32
+  learning_rate: 1.0e-5
+  weight_decay: 0.01
+  warmup_ratio: 0.1
+  lr_scheduler_type: linear
+  fp16: false                            # DeBERTa-v3 has known fp16 unscale_
+                                         # issue ("Attempting to unscale FP16
+                                         # gradients") on some Trainer paths
+  bf16: false                            # P100 doesn't support bf16
+  evaluation_strategy: epoch
+  save_strategy: epoch
+  load_best_model_at_end: true
+  metric_for_best_model: eval_accuracy
+  greater_is_better: true
+  logging_steps: 100
+  save_total_limit: 2
+  report_to: tensorboard
+  dataloader_num_workers: 2
+  optim: adamw_torch
+  gradient_checkpointing: false

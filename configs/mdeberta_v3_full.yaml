@@ -1,0 +1,51 @@
+# mDeBERTa-v3-base on RTX 2070 — full-train mode (CoAT train without inner-val
+# holdout). Used after the holdout-based run validated the approach, to squeeze
+# out the last ~0.5-1 п.п. by using all 172k labelled examples.
+#
+# Caveat: with inner_val_size=0, model-selection (load_best_model_at_end)
+# happens on CoAT validation which is the same set we use as our internal
+# 'test'. The resulting numbers on CoAT-val are NOT comparable to prior runs —
+# but the RuATD-2022 leaderboard remains a clean honest test.
+
+experiment_name: mdeberta_v3_full
+seed: 42
+
+task:
+  name: binary
+  num_labels: 2
+
+data:
+  cache_dir: data/raw
+  max_length: 256
+  truncation: longest_first
+  inner_val_size: 0           # ← full CoAT train, no carve
+
+model:
+  backbone: microsoft/mdeberta-v3-base
+  dropout: 0.1
+  pooling: cls
+
+training:
+  output_dir: checkpoints/mdeberta_v3_full
+  num_train_epochs: 3
+  per_device_train_batch_size: 8
+  per_device_eval_batch_size: 16
+  gradient_accumulation_steps: 4
+  learning_rate: 1.0e-5
+  weight_decay: 0.01
+  warmup_ratio: 0.1
+  lr_scheduler_type: linear
+  fp16: false
+  bf16: false
+  evaluation_strategy: epoch
+  save_strategy: epoch
+  load_best_model_at_end: true
+  metric_for_best_model: eval_accuracy
+  greater_is_better: true
+  logging_steps: 100
+  save_total_limit: 3
+  report_to: tensorboard
+  dataloader_num_workers: 2
+  optim: adamw_torch
+  gradient_checkpointing: true
+  resume_from_latest: true

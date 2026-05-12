@@ -1,0 +1,45 @@
+# ruRoBERTa-large on RTX 2070 (8GB) — fp16 with grad checkpointing.
+# 355M params; eff batch 32 via bs=4 + accum=8.
+
+experiment_name: ruroberta_large_2070
+seed: 42
+
+task:
+  name: binary
+  num_labels: 2
+
+data:
+  cache_dir: data/raw
+  max_length: 256
+  truncation: longest_first
+  inner_val_size: 0.1
+
+model:
+  backbone: ai-forever/ruRoberta-large
+  dropout: 0.1
+  pooling: cls
+
+training:
+  output_dir: checkpoints/ruroberta_large_2070
+  num_train_epochs: 3
+  per_device_train_batch_size: 4
+  per_device_eval_batch_size: 8
+  gradient_accumulation_steps: 8         # eff bs = 32
+  learning_rate: 1.0e-5
+  weight_decay: 0.01
+  warmup_ratio: 0.1
+  lr_scheduler_type: linear
+  fp16: true                             # RoBERTa OK with fp16 (unlike DeBERTa-v3)
+  bf16: false
+  evaluation_strategy: epoch
+  save_strategy: epoch
+  load_best_model_at_end: true
+  metric_for_best_model: eval_accuracy
+  greater_is_better: true
+  logging_steps: 100
+  save_total_limit: 2
+  report_to: tensorboard
+  dataloader_num_workers: 2
+  optim: adamw_torch
+  gradient_checkpointing: true           # essential for ruRoBERTa-large on 8GB
+  resume_from_latest: true

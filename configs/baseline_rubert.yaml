@@ -1,0 +1,44 @@
+# Baseline: ruBERT fine-tuning on CoAT/RuATD binary detection.
+# This config is meant to *reproduce* the organizers' published baseline before
+# we move to stronger encoders.
+
+experiment_name: baseline_rubert_binary
+seed: 42
+
+task:
+  name: binary          # binary | multiclass
+  num_labels: 2
+
+data:
+  cache_dir: data/raw
+  max_length: 256
+  truncation: longest_first
+  inner_val_size: 0.1     # carve 10% of train as inner-val; HF "validation" → our test
+
+model:
+  backbone: DeepPavlov/rubert-base-cased   # 180M, ~700MB; fits 8GB
+  dropout: 0.1
+  pooling: cls                              # cls | mean | attention
+
+training:
+  output_dir: checkpoints/baseline_rubert_binary
+  num_train_epochs: 3
+  per_device_train_batch_size: 32
+  per_device_eval_batch_size: 64
+  gradient_accumulation_steps: 1
+  learning_rate: 2.0e-5
+  weight_decay: 0.01
+  warmup_ratio: 0.1
+  lr_scheduler_type: linear
+  fp16: true                # use fp16 on RTX 2070; switch off on Mac MPS
+  bf16: false
+  evaluation_strategy: epoch
+  save_strategy: epoch
+  load_best_model_at_end: true
+  metric_for_best_model: eval_accuracy
+  greater_is_better: true
+  logging_steps: 50
+  save_total_limit: 2
+  report_to: tensorboard
+  dataloader_num_workers: 2
+  optim: adamw_torch

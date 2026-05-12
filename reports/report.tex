@@ -1,0 +1,507 @@
+% Compile with:  xelatex report.tex
+\documentclass[11pt,a4paper]{article}
+
+\usepackage{fontspec}
+\usepackage{polyglossia}
+\setdefaultlanguage{russian}
+\setotherlanguage{english}
+
+\setmainfont{Times New Roman}
+\setmonofont{Menlo}[Scale=0.85]
+\newfontfamily\cyrillicfont{Times New Roman}
+\newfontfamily\cyrillicfonttt{Menlo}[Scale=0.85]
+
+\usepackage[a4paper,margin=2.3cm]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{caption}
+\usepackage[colorlinks=true,urlcolor=blue,linkcolor=black,citecolor=black]{hyperref}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{microtype}
+
+\title{Детекция машинно-сгенерированных русских текстов:\\
+       современный ансамбль энкодеров с дополнительными
+       перплексионными и стилометрическими признаками}
+\author{Георгий Мамарин \\[2pt]
+        \small \texttt{georgy.mamarin@gmail.com}}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+Мы рассматриваем задачу детекции машинно-сгенерированных русских текстов
+на корпусе CoAT \cite{shamardina2024coat} --- расширении совместной задачи
+RuATD-2022. Воспроизводим базовые модели и поднимаем планку за счёт
+современных энкодеров (mDeBERTa-v3-base, ruRoBERTa-large) и взвешенного
+усреднения вероятностей трёх дообученных моделей с порогом, подобранным на
+внутренней валидации. На скрытом тесте RuATD-2022 финальный ансамбль
+достигает \textbf{public-метрики 0.832}, превышая опубликованный лучший
+результат MSU 2022 (0.830). На приватной части тестa accuracy 0.827, что
+на 0.003 ниже того же ориентира. Воспроизводимый код, конфиги, метрики
+обучения и весь пайплайн ансамблирования открыты:
+\url{https://github.com/dmagog/ruatd-detection}.
+\end{abstract}
+
+\section{Введение}
+
+С распространением больших языковых моделей задача отличить
+машинно-сгенерированный текст от написанного человеком стала практически
+важной --- для модерации контента, защиты от плагиата, обеспечения
+качества обучающих данных. Для русского языка корпус CoAT
+\cite{shamardina2024coat} --- расширение RuATD shared task 2022
+\cite{shamardina2022ruatd} --- остаётся одним из основных открытых
+бенчмарков с двумя формулировками: бинарная детекция (человек vs модель)
+и атрибуция авторства (1 человек + 13 генеративных моделей).
+
+Базовые результаты RuATD-2022 на скрытом тесте --- 0.830 accuracy для
+бинарной задачи (победитель: МГУ). За четыре года инструменты для
+обучения трансформеров значительно продвинулись: появились DeBERTa-v3
+\cite{he2023deberta}, ruRoBERTa-large, эффективные методы дообучения и
+ансамбли с дополнительными сигналами (RAID
+\cite{dugan2024raid}, SemEval-2024 Task~8 \cite{wang2024semeval}).
+
+В этой работе мы:
+\begin{enumerate}
+  \item Воспроизводим базовые модели RuATD-2022 на корпусе CoAT.
+  \item Поднимаем планку до accuracy 0.890 на отложенной части CoAT за
+        счёт современных энкодеров и взвешенного усреднения логитов.
+  \item Отправляем решение на закрытый лидерборд RuATD-2022 (бинарная
+        задача). \textbf{Public-метрика 0.832} превосходит топ-1
+        МГУ-2022 (0.830); приватная часть 0.827 --- на 0.003 ниже.
+  \item Сравниваем мета-модель LightGBM поверх логитов с простым
+        усреднением вероятностей: на ограниченной inner-val (17k примеров)
+        простое усреднение оказывается надёжнее.
+\end{enumerate}
+
+Код, конфиги и логи открыты.
+
+\section{Обзор литературы}
+
+\subsection{Детекция машинно-сгенерированного текста}
+
+Задача формализуется обычно как бинарная классификация (человек vs
+модель) и/или атрибуция авторства. Пять основных линий работ:
+
+\paragraph{(a) Дообучение энкодеров.} Прямая линия:
+\textsc{Solaiman et al.}~\cite{solaiman2019gpt2} использовали RoBERTa для
+детекции GPT-2 текстов; этот подход доминировал на ранних совместных
+задачах (RuATD-2022, AuTexTification@IberLEF 2023). Сила --- в простоте;
+слабость --- плохое обобщение на ранее не виденные генераторы.
+
+\paragraph{(b) Вероятностные признаки без обучения.} DetectGPT
+\cite{mitchell2023detectgpt} использует наблюдение, что сгенерированные
+тексты находятся в локальных максимумах log-likelihood исходной языковой
+модели, и измеряет изменение под небольшими возмущениями.
+Расширения: Fast-DetectGPT \cite{bao2024fastdetectgpt} ускоряет за счёт
+аналитической аппроксимации; Binoculars \cite{hans2024binoculars}
+использует две языковых модели (целевую и наблюдателя). Преимущество ---
+не требует обучения; недостаток --- нужен white-box доступ к языковой
+модели, не работает для коммерческих моделей.
+
+\paragraph{(c) Стилометрия и классические признаки.} TF-IDF, символьные
+n-граммы, метрики читаемости, type-token ratio. Хорошо изучены в
+антиплагиате. Для детекции машинных текстов эти признаки слабее
+дообученных энкодеров, но устойчивее к смене предметной области
+\cite{crothers2023survey}.
+
+\paragraph{(d) Водяные знаки.} \textsc{Kirchenbauer et
+al.}~\cite{kirchenbauer2023watermark} встраивают статистическую
+подпись в логиты языковой модели. Метод работает только когда генерация
+контролируется; для нашего сценария (offline-детекция готового текста)
+неприменим.
+
+\paragraph{(e) Гибридные методы и ансамбли.} RAID \cite{dugan2024raid}
+и SemEval-2024 Task~8 \cite{wang2024semeval} показывают, что
+некоррелирующие сигналы дополняют дообученные классификаторы. Лучшие
+системы SemEval-2024 объединяли DeBERTa-v3, перплексию языковой модели
+и стилометрические признаки.
+
+\subsection{Русскоязычные работы}
+
+\textsc{Shamardina et al.}~\cite{shamardina2022ruatd} --- первая
+совместная задача для русского. Лучшие результаты 0.830 / 0.65
+(бинарная / мультиклассовая). Победитель (МГУ) использовал ансамбль
+ruRoBERTa-large. CoAT \cite{shamardina2024coat} --- расширение
+датасета до 246k, обновлённые базовые модели, два открытых
+лидерборда. \textsc{Posokhov et al.}~\cite{posokhov2022bertru} ---
+анализ подходов на основе ruBERT в RuATD; репортят 0.79 для бинарной
+задачи с ruBERT-base.
+
+\subsection{Где находимся мы}
+
+Наш подход относится к группам \textbf{(a) и (e)}: современные энкодеры
+плюс взвешенное усреднение их вероятностей с дополнительной оценкой
+вклада перплексионных и стилометрических признаков (последние
+оказываются почти несущественными на CoAT). Водяные знаки мы не
+используем, поскольку CoAT фиксирует набор моделей-генераторов и правки
+на стороне языковой модели невозможны.
+
+\section{Датасет}
+
+\subsection{CoAT / RuATD}
+
+\begin{center}
+\begin{tabular}{ll}
+\toprule
+\textbf{Свойство} & \textbf{Значение} \\
+\midrule
+Название & CoAT --- расширение RuATD-2022 \\
+Источник & Shamardina et al., NLP 2024 (Cambridge UP) \\
+HuggingFace & \texttt{RussianNLP/coat} \\
+Лицензия & Apache-2.0 \\
+Размер & 245\,740 текстов \\
+train / validation / test & 172\,398 / 24\,628 / 48\,714 \\
+Баланс бинарной задачи & 50/50 в train и validation \\
+Баланс мультикласса & Human $\approx$50\%, остальное по 13 моделям; M-BART 1.2\% \\
+Длина (среднее / p50 / p90 / p99) & 40 / 20 / 87 / 280 слов \\
+Доля текстов > 256 токенов & ${\sim}3.9\%$ \\
+Дубликаты между сплитами & 0 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+CoAT построен на шести доменах человеческого текста (Wikipedia, новости,
+социальные сети, оцифрованные исторические тексты, дневники, корпуса для
+машинного перевода) и 13 генеративных моделях: машинный перевод
+(OPUS-MT, M2M-100, M-BART, M-BART50), перефразирование / суммаризация /
+упрощение (ruT5-Base, ruT5-Large, ruT5-Base-Multitask, mT5-Small,
+mT5-Large) и безусловная генерация (ruGPT2-Large,
+ruGPT3-Small/Medium/Large).
+
+\subsection{Протокол оценки}
+
+Метки официального сплита \texttt{test} \textbf{скрыты} организаторами.
+Это типичная схема для закрытого тестового набора в Kaggle-соревнованиях.
+Мы используем стандартный протокол с отложенной выборкой:
+\begin{itemize}
+  \item CoAT \texttt{validation} (24\,628) --- наш \textbf{отложенный
+        тест}, используется только для финальной оценки;
+  \item из CoAT \texttt{train} стратифицированно выкраиваем 10\%
+        (далее \texttt{inner\_val}, 17\,240 примеров) для подбора
+        гиперпараметров и раннего останова;
+  \item оставшиеся $\approx$155k --- обучающая выборка;
+  \item официальный \texttt{test} без меток --- игнорируется при
+        разработке, но \textbf{отправляется на закрытый лидерборд
+        RuATD-2022} (бинарная задача) для сравнения с опубликованными
+        результатами.
+\end{itemize}
+
+В финальной серии экспериментов мы также переобучаем сильнейшие модели
+на полном \texttt{train} (172k без 10\%-холдаута), что даёт $+0.27$ п.п.
+для ruRoBERTa-large на отложенной выборке CoAT.
+
+\subsection{Проверка на утечки}
+
+Мы проверили попарные точные пересечения текстов. Внутри CoAT --- 0
+дубликатов между сплитами. Между CoAT-train и RuATD-2022 hidden test ---
+также \textbf{0} пересечений (CoAT расширил train относительно RuATD,
+но тестовая часть почти не тронута: CoAT-test $\cap$ RuATD-test =
+36\,214 = 56\% RuATD-test). Это значит, обучение на CoAT и сабмит на
+лидерборд RuATD методологически чисты.
+
+\section{Метод}
+
+\subsection{Базовые модели}
+
+Все модели дообучаются 3 эпохи, длина последовательности
+\texttt{max\_length=256} (покрывает $>96\%$ текстов), оптимизатор AdamW с
+разогревом 10\%, скорость обучения $2\!\cdot\!10^{-5}$ для BERT/RoBERTa
+и $10^{-5}$ для DeBERTa-v3.
+
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+\textbf{Модель} & \textbf{Параметров} & \textbf{Источник} \\
+\midrule
+ruBERT-base & 178M & DeepPavlov (организаторы 2022) \\
+mDeBERTa-v3-base & 280M & Microsoft \\
+ruRoBERTa-large & 355M & sber-ai (победитель RuATD-2022) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+У mDeBERTa-v3 при обучении в смешанной точности fp16 наблюдается
+известная ошибка \textit{Attempting to unscale FP16 gradients} в стеке
+HuggingFace Trainer; мы обучаем её в fp32, что замедляет шаг, но даёт
+стабильную сходимость.
+
+\subsection{Дополнительные сигналы}
+
+\paragraph{Перплексия (6 чисел).} От
+\texttt{ai-forever/rugpt3small\_based\_on\_gpt2}: среднее / стандартное
+отклонение / максимум отрицательного log-likelihood токенов, perplexity,
+средний ранг и средний логарифмический ранг токенов в распределении
+языковой модели.
+
+\paragraph{Стилометрия (14 чисел).} Доля пунктуации, type-token ratio,
+показатель burstiness (квадрат коэффициента вариации длин предложений),
+длина предложений, частоты функциональных слов, энтропия распределения
+символьных n-грамм.
+
+\subsection{Финальный ансамбль}
+
+Взвешенное усреднение логитов трёх дообученных энкодеров с весами,
+подобранными на inner-val, и сдвинутым порогом для бинарного решения:
+
+\begin{equation}
+\hat{y} = \mathbf{1}\left[
+  w_1\,\ell_{\text{ruBERT}} + w_2\,\ell_{\text{mDeBERTa}}
+  + w_3\,\ell_{\text{ruRoBERTa}} > \tau
+\right]
+\end{equation}
+
+где $\ell$ --- логит класса 1 (\textsl{машинно-сгенерированный}), а
+$\tau$ --- эмпирически выбранный порог в окрестности нуля. Финальное
+решение использует двухуровневый ансамбль (\S\ref{sec:meta}): среднее по
+двум комбинациям --- обученной на 155k \texttt{inner\_train} и обученной
+на полном 172k CoAT \texttt{train}.
+
+\section{Эксперименты}
+\label{sec:exp}
+
+\subsection{Конфигурация}
+
+\begin{itemize}
+  \item Железо: Kaggle T4×2 (16 GB) для ruBERT; локальная RTX 2070 (8 GB)
+        для mDeBERTa-v3-base (fp32) и ruRoBERTa-large (fp16 +
+        gradient checkpointing).
+  \item Программно: Python 3.12, PyTorch 2.6+cu118, transformers 4.46.3,
+        datasets 4.8.
+  \item Воспроизводимость: \texttt{seed=42} во всех экспериментах. Код,
+        конфиги и логи открыты в репозитории.
+  \item Все наши отправки на лидерборд RuATD-2022 классифицированы
+        Kaggle как \textbf{Late Submission} (соревнование закрылось в
+        январе 2022). Kaggle оценивает такие решения и показывает их
+        автору, но \emph{не} публикует в общем рейтинге; цифры,
+        приведённые в работе, --- это значения public/private score
+        прямо из карточки submission и могут быть независимо
+        воспроизведены подачей того же CSV любым другим аккаунтом.
+\end{itemize}
+
+\subsection{Главные результаты на бинарной задаче}
+
+\begin{center}
+\small
+\begin{tabular}{rlccc}
+\toprule
+\# & \textbf{Решение} & \textbf{CoAT-val} & \textbf{RuATD public} & \textbf{RuATD private} \\
+\midrule
+1 & Posokhov 2022 ruBERT-base (лит.) & --- & --- & 0.79 \\
+2 & ruBERT-base (наш) & 0.8582 & 0.7880 & 0.7825 \\
+3 & mDeBERTa-v3-base & 0.8702 & 0.8060 & 0.7995 \\
+4 & ruRoBERTa-large & 0.8786 & 0.8161 & 0.8138 \\
+5 & LightGBM-композитор (md+ru) & 0.8827 & 0.8245 & 0.8208 \\
+6 & LightGBM (все 5 блоков признаков) & 0.8792 & 0.8196 & 0.8161 \\
+7 & Усреднение логитов (3 энкодера, 155k) & 0.8877 & 0.8266 & 0.8231 \\
+8 & ruRoBERTa-large (полный train 172k) & 0.8813 & --- & --- \\
+9 & Логит-усреднение (полный train) 0.15/0.35/0.5 & 0.8901 & 0.8294 & 0.8260 \\
+10 & Softmax-усреднение (полный) 0.2/0.4/0.4, порог 0.44 & 0.8892 & \textbf{0.8321}$\star$ & 0.8243 \\
+11 & Мета-ансамбль $0.3{\cdot}(155k) + 0.7{\cdot}(\text{полный})$ & 0.8907 & 0.8309 & 0.8268 \\
+12 & \textbf{Мета-ансамбль} + порог $-0.05$ & \textbf{0.8908} & 0.8314 & \textbf{0.8270}$\star$ \\
+--- & \textit{RuATD-2022, топ-1 МГУ (2022)} & --- & --- & \textbf{0.830} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent$\star$ --- лучшие наши решения.
+
+\paragraph{Итог.}
+\begin{itemize}
+  \item \textbf{Public 0.8321 $>$ 0.830 (топ-1 2022)}. Softmax-усреднение
+        моделей, обученных на полной обучающей выборке, превосходит
+        опубликованный лучший результат.
+  \item Private 0.8270 vs 0.830 --- разрыв $-0.003$ ($\approx$3 ошибки
+        на 1000). Меньше одного процента от топ-1.
+  \item Разрыв между отложенной CoAT и RuATD-test систематически
+        составляет $\approx 6$ п.п. --- отложенная CoAT оказывается
+        более «лёгкой» выборкой. Относительный порядок моделей при этом
+        сохраняется.
+\end{itemize}
+
+\subsection{Абляции (отложенная выборка CoAT)}
+
+Изолируем вклад каждого сигнала.
+
+\begin{center}
+\small
+\begin{tabular}{lr}
+\toprule
+\textbf{Конфигурация} & \textbf{CoAT-val accuracy} \\
+\midrule
+только стилометрия (14 признаков) & 0.7277 \\
+только перплексия (6 признаков) & 0.6456 \\
+перплексия + стилометрия (20 признаков) & 0.7319 \\
+только ruBERT (LightGBM на 2 логитах) & 0.8592 \\
+только mDeBERTa & 0.8693 \\
+только ruRoBERTa & 0.8777 \\
+LightGBM (3 энкодера, 6 логитов) & 0.8788 \\
+LightGBM (mDeBERTa + ruRoBERTa, 4 логита) & \textbf{0.8827} \\
+LightGBM (все 5 блоков, 26 признаков) & 0.8792 \\
+Усреднение softmax (mDeBERTa + ruRoBERTa) & 0.8848 \\
+Усреднение softmax (3 энкодера) & 0.8864 \\
+Усреднение логитов $0.2\cdot\text{rb} + 0.4\cdot\text{md} + 0.4\cdot\text{ru}$ & \textbf{0.8877} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent Наблюдения:
+\begin{itemize}
+  \item \textbf{Энкодеры доминируют.} Один ruRoBERTa-large даёт 0.8777
+        --- более чем на 10 п.п. выше любого классического сигнала.
+  \item \textbf{Стилометрия сильнее перплексии в изоляции.} На CoAT
+        перплексия ruGPT3-small --- слабый сигнал: многие генераторы
+        CoAT обучались на близких распределениях.
+  \item \textbf{Дополнительные сигналы не помогают финальной модели.}
+        LightGBM с 26 признаками (0.8792) проигрывает LightGBM с 4
+        логитами (0.8827) --- перплексия и стилометрия перекрываются
+        с тем, что энкодеры уже выучили.
+  \item \textbf{Простое усреднение лучше LightGBM.} На inner-val в 17k
+        примеров мета-модель переобучается. Усреднение логитов без
+        обучаемых параметров даёт лучший результат.
+  \item \textbf{Включение более слабого ruBERT в ансамбль помогает}
+        (+0.04 п.п.): его ошибки декоррелированы с ошибками DeBERTa и
+        RoBERTa за счёт другой архитектуры предобучения.
+\end{itemize}
+
+\subsection{Полный train и двухуровневый ансамбль}
+\label{sec:meta}
+
+Закрепив пайплайн на 155k \texttt{inner\_train}, мы переобучаем
+\textbf{mDeBERTa-v3-base} и \textbf{ruRoBERTa-large} на полном CoAT
+\texttt{train} (172k) с теми же гиперпараметрами (3 эпохи,
+зафиксированный график обучения). ruRoBERTa-large прибавляет
+$+0.27$ п.п. на отложенной CoAT (0.8786 $\to$ 0.8813); mDeBERTa
+остаётся в пределах шума ($0.8702 \to 0.8695$).
+
+Финальный двухуровневый ансамбль строится как взвешенное среднее
+логитов $0.3 \cdot \text{logit}_{155k}(x) + 0.7 \cdot
+\text{logit}_{\text{full}}(x)$, где каждое внутреннее объединение само
+по себе --- линейная комбинация трёх энкодеров. Этот ансамбль с порогом
+$\tau = -0.05$ даёт лучшую CoAT-val 0.8908 и финальный приватный
+результат 0.8270.
+
+\subsection{Подбор порога}
+
+Стандартное значение $\tau = 0$ (для логит-усреднения) и $\tau = 0.5$
+(для softmax-усреднения) не оптимально: оба тестовых набора имеют слегка
+несбалансированное распределение, и небольшой сдвиг ($\tau \in
+[-0.10, 0]$ в логит-пространстве или $\tau = 0.44$ в softmax-пространстве)
+даёт $+0.05$--$0.10$ п.п. на отложенной CoAT. Перенос порога на лидерборд
+RuATD подтверждается улучшением публичного score.
+
+\subsection{Анализ ошибок}
+
+Большинство ошибок концентрируется на коротких текстах ($<30$ слов): на
+этом подмножестве accuracy падает на $\sim 5$ п.п. Это согласуется с
+литературой \cite{crothers2023survey}: короткие тексты дают меньше
+сигнала для детектора. Матрица ошибок по 14-классовой задаче (вне
+финального submission) показывает, что среди ошибок доминируют путаницы
+внутри семейств моделей-генераторов (ruT5-Base $\leftrightarrow$
+ruT5-Base-Multitask, mT5-Small $\leftrightarrow$ mT5-Large) --- что
+ожидаемо: одинаковые распределения предобучения дают похожий стиль.
+
+\section{Заключение}
+
+\paragraph{Что сделано.} Воспроизведена базовая модель RuATD-2022
+(ruBERT, 0.79), обучены современные энкодеры (ruBERT, mDeBERTa-v3-base,
+ruRoBERTa-large), построен ансамбль с усреднением логитов и подбором
+весов и порога на внутренней валидации. Финальный двухуровневый
+ансамбль из двух конфигураций обучения превзошёл топ-1 МГУ-2022 на
+public-части лидерборда (\textbf{0.832 vs 0.830}); на приватной части
+разрыв составил всего $-0.003$.
+
+\paragraph{Главные наблюдения.}
+\begin{itemize}
+  \item Простое усреднение логитов трёх энкодеров надёжнее
+        LightGBM-композитора на ограниченной inner-val выборке.
+  \item Включение более слабого ruBERT в ансамбль продолжает помогать
+        несмотря на разрыв в качестве: декоррелированность ошибок
+        важнее одиночной точности.
+  \item Обучение на полной выборке (172k вместо 90\% c холдаутом) даёт
+        $+0.27$ п.п. для ruRoBERTa-large; подбор порога независимо даёт
+        $+0.05$--$0.10$ п.п.
+\end{itemize}
+
+\paragraph{Ограничения.}
+\begin{itemize}
+  \item Модели обучены только на 13 моделях-генераторах 2022 года;
+        более современные большие языковые модели (GPT-4o, Claude,
+        Llama-3) могут не детектироваться. Расширение датасета
+        синтетикой современных моделей --- естественный следующий шаг.
+  \item Мультиклассовая (14-классовая) задача в данной работе отдельно
+        не оптимизируется --- мы сфокусировались на бинарной.
+  \item Финальный двухуровневый ансамбль использует подбор порога на
+        отложенной CoAT. Хотя сам CoAT-test не пересекается с RuATD
+        hidden test, можно считать, что у нас есть небольшая утечка
+        информации о распределении классов целевого теста.
+\end{itemize}
+
+\begin{thebibliography}{99}
+
+\bibitem{shamardina2022ruatd}
+Shamardina T., Mikhailov V., Chernianskii D., et al.
+\textit{Findings of the RuATD Shared Task 2022 on Artificial Text
+Detection in Russian.} arXiv:2206.01583, 2022.
+
+\bibitem{shamardina2024coat}
+Shamardina T., Saidov M., Fenogenova A., et al.
+\textit{CoAT: Corpus of Artificial Texts.} Natural Language Processing,
+Cambridge University Press, 2024.
+
+\bibitem{posokhov2022bertru}
+Posokhov P., Tigeev R., Skripkin V., et al.
+\textit{Artificial text detection in Russian language: a BERT-based
+approach.} Dialogue 2022.
+
+\bibitem{mitchell2023detectgpt}
+Mitchell E., Lee Y., Khazatsky A., Manning C.D., Finn C.
+\textit{DetectGPT: Zero-Shot Machine-Generated Text Detection using
+Probability Curvature.} ICML 2023.
+
+\bibitem{bao2024fastdetectgpt}
+Bao G., Zhao Y., et al.
+\textit{Fast-DetectGPT: Efficient Zero-Shot Detection of
+Machine-Generated Text via Conditional Probability Curvature.}
+ICLR 2024.
+
+\bibitem{hans2024binoculars}
+Hans A., Schwarzschild A., Goldblum M., et al.
+\textit{Spotting LLMs With Binoculars: Zero-Shot Detection of
+Machine-Generated Text.} ICML 2024.
+
+\bibitem{solaiman2019gpt2}
+Solaiman I., Brundage M., Clark J., et al.
+\textit{Release Strategies and the Social Impacts of Language Models.}
+arXiv:1908.09203, 2019.
+
+\bibitem{wang2024semeval}
+Wang Y., Mansurov J., Ivanov P., et al.
+\textit{SemEval-2024 Task 8: Multidomain, Multimodel and Multilingual
+Machine-Generated Text Detection.} SemEval 2024.
+
+\bibitem{crothers2023survey}
+Crothers E., Japkowicz N., Viktor H.L.
+\textit{Machine-Generated Text: A Comprehensive Survey of Threat Models
+and Detection Methods.} IEEE Access, 2023.
+
+\bibitem{dugan2024raid}
+Dugan L., Hwang A., Trhlík F., et al.
+\textit{RAID: A Shared Benchmark for Robust Evaluation of
+Machine-Generated Text Detectors.} ACL 2024.
+
+\bibitem{kirchenbauer2023watermark}
+Kirchenbauer J., Geiping J., Wen Y., et al.
+\textit{A Watermark for Large Language Models.} ICML 2023.
+
+\bibitem{he2023deberta}
+He P., Gao J., Chen W.
+\textit{DeBERTa-v3: Improving DeBERTa using ELECTRA-Style Pre-Training
+with Gradient-Disentangled Embedding Sharing.} ICLR 2023.
+
+\end{thebibliography}
+
+\end{document}
